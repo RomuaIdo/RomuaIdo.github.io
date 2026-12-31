@@ -2,11 +2,11 @@
 title: Cinto Alerta
 summary: Cinto vestível que detecta quedas de idosos no próprio dispositivo e aciona um cuidador pelo Telegram, sem depender do Wi-Fi da casa no lado do usuário.
 domain: embedded
-stack: [ESP32-S3, C++, PlatformIO, TinyML, BMI270, SPI, ESP-NOW, FreeRTOS, LittleFS, Telegram Bot API]
+stack: [ESP32-S3, C++, PlatformIO, TinyML, CNN, BMI270, SPI, Light sleep, ESP-NOW, FreeRTOS, LittleFS, Telegram Bot API, Unity]
 start: '2026-09'
 end: '2026-12'
 context: Oficinas de Integração 2, Engenharia da Computação, UTFPR
-role: Firmware da estação base (master) — UI web de configuração, recepção ESP-NOW, alertas via Telegram e fila de reenvio persistida em LittleFS.
+role: Firmware da base e do cinto, incluindo a IA embarcada — UI web de configuração, alertas via Telegram e fila de reenvio persistente na base; pareamento ESP-NOW, amostragem da BMI270 e detecção de quedas no próprio cinto.
 team:
   - { name: Rafael de Andrade Fernandes, github: Rafael-de-Andrade-Fernandes, confirmed: true }
   - { name: Arthur Gabriel Pellegrini Heberle, github: Arthur-Heberle, confirmed: true }
@@ -15,14 +15,27 @@ repos:
 order: 1
 ---
 
+import belt from '../../../assets/projects/cinto-alerta/belt.jpg';
+import base from '../../../assets/projects/cinto-alerta/base.jpg';
+import beltInside from '../../../assets/projects/cinto-alerta/belt-inside.jpg';
+import case3d from '../../../assets/projects/cinto-alerta/case-3d.png';
+import schematic from '../../../assets/projects/cinto-alerta/schematic.png';
+import portal from '../../../assets/projects/cinto-alerta/portal-alert.jpg';
+import telegram from '../../../assets/projects/cinto-alerta/telegram.jpg';
+
 ## Contexto e problema
 
 A gravidade de uma queda em idosos depende menos do impacto e mais do **tempo até o socorro**. Quem cai sozinho em casa e não consegue levantar pode passar horas no chão. Pedir ajuda pelo celular falha justamente nos casos mais graves: perda de consciência, fratura de quadril ou o telefone em outro cômodo.
 
 O Cinto Alerta é um protótipo acadêmico em dois nós:
 
-- **Cinto** (ESP32-S3 SuperMini, bateria): lê uma IMU, classifica o movimento no próprio dispositivo e, em caso de queda, vibra e acende um LED por alguns segundos antes de enviar o alerta.
-- **Base** (ESP32-S3-DevKitC-1 N16R8, na tomada): recebe o alerta por ESP-NOW e notifica cuidadores pelo Telegram.
+- **Cinto** (ESP32-S3 SuperMini, LiPo de 500 mAh): uma IMU BMI270 amostra na própria FIFO enquanto o ESP32-S3 fica em light sleep. Uma heurística barata seleciona janelas candidatas e uma 1D CNN confirma a queda no próprio dispositivo; então o cinto vibra, apita e pisca em vermelho por 5 s antes de enviar o alerta.
+- **Base** (ESP32-S3-DevKitC-1 N16R8, na tomada): recebe o alerta por ESP-NOW e notifica cuidadores pelo Telegram, além de listar cada alerta com a situação da entrega.
+
+<div class="grid gap-x-4 sm:grid-cols-2">
+<Figure src={belt} alt="Caixa branca impressa em 3D presa a um cinto preto, sobre uma bancada" caption="Cinto: a caixa passa pelo cinto do próprio usuário." />
+<Figure src={base} alt="Estação base em um gabinete preto de tomada, ligada a uma régua, com LED verde aceso" caption="Base: ligada direto na tomada." />
+</div>
 
 Não é um dispositivo médico: não há validação clínica e os dados de treino vêm de quedas simuladas por adultos jovens.
 
@@ -31,9 +44,9 @@ Não é um dispositivo médico: não há validação clínica e os dados de trei
 ```ascii title="Visão geral do sistema"
 +--------------------+   ESP-NOW (rádio direto)  +----------------------+
 |       CINTO        | ------------------------> |         BASE         |
-| ESP32-S3 SuperMini |   Alert / AlertAck        | ESP32-S3 N16R8       |
-| BMI270 (SPI, FIFO) |                           | AP+STA, portal web   |
-| 1D CNN (TinyML)    |                           | fila em LittleFS     |
+| ESP32-S3 SuperMini |   Alert / AlertAck /      | ESP32-S3 N16R8       |
+| BMI270 (SPI, FIFO) |   BatteryStatus           | AP+STA, portal web   |
+| heurística + CNN   |                           | fila em LittleFS     |
 +--------------------+                           +----------+-----------+
                                                             | HTTPS
                                                             v
@@ -44,25 +57,38 @@ Não é um dispositivo médico: não há validação clínica e os dados de trei
 
 **Cintura, não pulso.** A ideia inicial era um relógio. O pulso se move independentemente do corpo: bater a mão na mesa, aplaudir ou tirar o relógio produzem assinaturas parecidas com uma queda. A cintura acompanha o centro de massa e só se move de verdade quando o corpo todo se move.
 
-**Janela de cancelamento.** Distinguir “caiu” de “sentou rápido no sofá” ainda não é um problema resolvido. A janela transforma um falso alarme crítico em um toque de botão, e cada cancelamento é um exemplo real de “não foi queda” para melhorar o modelo.
+**Janela de cancelamento.** Distinguir “caiu” de “sentou rápido no sofá” ainda não é um problema resolvido. Uma janela de 5 s transforma um falso alarme crítico em um toque de botão, e cada cancelamento é um exemplo real de “não foi queda” para melhorar o modelo. Ela começou com 10 s e foi reduzida à metade para cortar latência.
 
 **ESP-NOW em vez do Wi-Fi da casa.** O cinto fala direto com a base. Como só a base conhece o canal do roteador, o pareamento começa no cinto, que varre os canais 1 a 13 com `PairRequest` em broadcast e trava no canal em que ouviu a base. A base só grava o cinto depois de um `PairConfirm`.
 
-**IMU via SPI com FIFO.** A IMU em uso é a Bosch **BMI270**, lida por `SPI` com interrupção de FIFO: o sensor acumula amostras e o ESP32-S3 lê em rajadas, em vez de acordar a cada amostra. A integração está em branches de desenvolvimento e ainda não chegou à branch principal, que mantém o driver anterior, de MPU-6050 via `I2C`.
+**IMU via SPI com FIFO.** O cinto começou com um MPU-6050, mas a FIFO dele desalinha ao transbordar e não comporta 2 s de acelerômetro e giroscópio a 50 Hz. O projeto migrou para a Bosch **BMI270** (`SPI`, FIFO de 2 KB, cerca de 3,4 s de amostras). Com o usuário parado, o ESP32-S3 fica em light sleep até a interrupção de movimento (any-motion, INT1) da BMI270 acordá-lo. Durante o movimento, ele acorda por um temporizador de 1 s, esvazia a FIFO e avalia janelas de 2 s. Em simulação sobre o SisFall, isso manteve a detecção idêntica e reduziu o tempo acordado durante o movimento de cerca de 52% para cerca de 1,4%.
 
-**Base sempre disponível.** A base roda em modo AP+STA: mantém a própria rede (`CintoAlerta-Master`) para configuração pelo celular e, ao mesmo tempo, se conecta ao roteador para falar com o Telegram.
+**Decisão em dois estágios.** O limiar de any-motion da BMI270 vai só até perto de 1 g e o sensor não tem detecção de high-g, então o primeiro filtro roda no ESP32-S3: impacto de pelo menos 1,6 g e mudança de orientação de pelo menos 40° na janela. Ele é calibrado para não perder quedas e deixa passar 21% das atividades cotidianas dos sujeitos de teste. Uma 1D CNN de 2.137 parâmetros (cerca de 67 mil MACs e 5 ms no ESP32-S3, em C++ puro, sem biblioteca de ML) descarta então os falsos candidatos. As entradas não dependem da orientação ($|a|$, $a$ ao longo da gravidade inicial e perpendicular a ela, $|\omega|$), então o cinto pode ficar em qualquer posição.
+
+**Base sempre disponível.** A base roda em modo AP+STA: mantém a própria rede (`CintoAlerta-Master`) para configuração pelo celular e, ao mesmo tempo, se conecta ao roteador para falar com o Telegram. Na rede da casa, a página também responde em `cintoalerta.local`.
 
 ## Implementação
 
-Minha parte é o firmware da base, um projeto PlatformIO (framework Arduino) organizado por responsabilidade:
+O sistema completo, cinto e base, está na branch `main` do repositório.
+
+Nós três dividimos firmware, eletrônica, modelo e mecânica. Eu trabalhei no firmware dos dois nós, incluindo a IA embarcada. Na base, isso abrange a interface web, o envio pelo Telegram e a fila persistente. No cinto, abrange o pareamento, a amostragem da BMI270 com light sleep e a detecção de quedas com a heurística e a CNN.
+
+### Firmware da base
+
+Um projeto PlatformIO (framework Arduino) organizado por responsabilidade:
 
 | Camada | Responsabilidade |
 |---|---|
 | `App/AppController` | Coordena Wi-Fi, NTP, fila de alertas, envio ao Telegram e portal |
-| `Web/WebPortal` | Servidor HTTP e API da página de configuração, servida a partir do LittleFS |
+| `Web/WebPortal` | Servidor HTTP e API da página de configuração, servida a partir do LittleFS; lista de alertas com situação da entrega |
 | `Network/EspNowTransceiver`, `PairingService` | Recepção ESP-NOW e máquina de pareamento |
+| `Network/WifiPolicy` | Só reconecta quando a rede salva aparece na varredura; trata timeouts, redes ocultas e senha errada |
 | `Messaging/TelegramTask` | Envio assíncrono em tasks do FreeRTOS (até 2 simultâneas) |
 | `Storage/CallQueueStorage`, `ConfigStorage` | Fila de reenvio e `config.json` persistidos em LittleFS |
+| `Domain/AlertLog` | Histórico de alertas exibido no portal, com a situação por destinatário |
+| `Util/StatusLed` | LED RGB da placa: Wi-Fi desconectado, conectando, conectado |
+
+<Figure src={portal} alt="Página da estação base com um alerta recebido às 18:42:00 e enviado ao Telegram às 18:42:03, acima da lista de cintos cadastrados" caption="Página servida pela base: alerta recebido às 18:42:00 e entregue ao Telegram às 18:42:03." size="md" />
 
 ### Protocolo
 
@@ -72,13 +98,13 @@ Todo quadro começa com um cabeçalho empacotado de 7 bytes, compartilhado entre
 #pragma pack(push, 1)
 struct Header {
     uint32_t magic;     // 0x42454C54, "BELT"
-    MessageType type;   // PairRequest, PairWait, PairAccept, PairConfirm, Alert, AlertAck
+    MessageType type;   // PairRequest, PairWait, PairAccept, PairConfirm, Alert, AlertAck, BatteryStatus
     uint16_t seq;       // replies echo the seq they answer
 };
 #pragma pack(pop)
 ```
 
-Quadros com `magic`, tipo ou tamanho inesperados são descartados. O cinto reenvia um `Alert` com o mesmo `seq` até receber o `AlertAck` correspondente.
+Quadros com `magic`, tipo ou tamanho inesperados são descartados. O cinto reenvia um `Alert` com o mesmo `seq` até receber o `AlertAck` correspondente, em até 10 tentativas. O `PairAccept` leva o canal Wi-Fi da base; o `BatteryStatus` leva a carga (%) e a tensão (mV) após cada leitura, e assim o portal mostra a bateria de cada cinto.
 
 ### Fila de reenvio
 
@@ -90,27 +116,61 @@ $$
 
 Respostas 400 ou 403 descartam apenas o chat afetado, sem bloquear os demais destinatários.
 
+<Figure src={telegram} alt="Conversa no Telegram com o bot do Cinto Alerta mostrando uma sequência de alertas de queda de teste de dois cintos" caption="Alertas dos dois cintos do protótipo chegando ao Telegram durante os testes." size="md" />
+
+### Firmware do cinto
+
+O pipeline de detecção roda inteiro no cinto. A CNN é treinada em PyTorch, e um script exporta os pesos para um cabeçalho C++ depois de conferir que eles reproduzem as probabilidades do Python. O treino só usa janelas que o firmware realmente entregaria, simulando o gatilho any-motion, as leituras da FIFO e a heurística sobre cada gravação do SisFall.
+
+Uma única tabela define LED, buzzer e vibração em cada estado, com prioridade queda > alerta > pareamento > bateria fraca > repouso. O cinto nunca entra em light sleep com o motor ou o buzzer ligados, e um watchdog o reinicia com todas as saídas desligadas se o loop travar.
+
+<Figure src={schematic} alt="Esquemático do cinto: ESP32-S3 Super Mini, BMI270 por SPI, buzzer e motor de vibração chaveados por transistores PN2222, dois botões e divisor de tensão da bateria" caption="Esquemático do cinto." />
+
+<div class="grid items-start gap-x-4 sm:grid-cols-2">
+<Figure src={beltInside} alt="Caixa do cinto aberta com o ESP32-S3 Super Mini, o módulo BMI270 e o buzzer em uma placa perfurada, ao lado da bateria LiPo" caption="Circuito em placa perfurada de 4 × 6 cm." />
+<Figure src={case3d} alt="Modelo 3D da base da caixa, com quatro colunas para insertos, entalhe do USB-C e rasgos laterais para o cinto" caption="Caixa modelada para impressão 3D em PETG." />
+</div>
+
 ### Testes
 
 Domínio, armazenamento, rede e mensagens têm suítes Unity executadas na placa (`pio test`), incluindo testes de persistência que escrevem na flash e testes de reinicialização. A interface web pode ser aberta sem hardware com `?mock`, que simula a API do firmware.
 
-<MediaPlaceholder what="Foto do protótipo: cinto e estação base" note="Foto de bancada a ser adicionada." />
+O cinto tem as próprias suítes: o pipeline de queda é comparado aos resultados do Python em janelas do SisFall (saídas da heurística e da CNN, invariância à orientação, tempo de inferência), além de testes do detector de quedas, da contagem de cancelamento, dos estados, do pareamento e do monitor de bateria.
 
-<MediaPlaceholder what="Captura da página de configuração no celular" note="Print do portal servido pela base (192.168.4.1)." ratio="9 / 16" />
+### Uma falha enganosa
+
+Depois de algumas quedas, o motor e o buzzer ficavam ligados. Parecia uma condição de corrida no firmware e, depois, uma queda de tensão; os registros do watchdog estreitaram a busca, e a causa real era um transistor defeituoso. As correções de firmware feitas no caminho foram mantidas.
 
 ## Resultados e próximos passos
 
-Métricas ainda não publicadas:
+**Offline, no SisFall.** Divisão por sujeito, com 8 sujeitos de teste que o modelo nunca viu. Percentual de gravações que gerariam alerta:
 
-| Métrica | Valor |
-|---|---|
-| Acurácia / sensibilidade do modelo (SisFall) | _a definir_ |
-| Latência queda → mensagem no Telegram | _a definir_ |
-| Autonomia da bateria do cinto | _a definir_ |
+| Configuração | Quedas alertadas | Atividades cotidianas alertadas |
+|---|---|---|
+| Só heurística | 100% | 21,0% |
+| Heurística + CNN (acelerômetro + giroscópio) | **100%** | **1,4%** |
+| Heurística + CNN (só acelerômetro) | 99,5% | 1,6% |
+
+**No protótipo.**
+
+| Métrica | Meta | Resultado |
+|---|---|---|
+| Quedas simuladas detectadas | ≥ 90% | 100% |
+| Atividades corretamente ignoradas | ≥ 95% | 96% |
+| Alarmes falsos em uso contínuo | ≤ 2 por dia | 2 em um fim de semana |
+| Latência até o Telegram | < 60 s | janela de cancelamento de 5 s + ≈ 3 s da base ao Telegram |
+| Autonomia da bateria | ≥ 48 h | 56 h |
+| Corrente em repouso | — | 1,5 mA |
+| Alcance do ESP-NOW | — | 35 m |
+| Base de volta após falta de energia | < 5 s | 4 s |
+
+As quedas foram simuladas por integrantes da equipe sobre colchão, sofá e chão; a validação com idosos em condições reais continua em aberto.
 
 Próximos passos:
 
-- Levar a integração do BMI270 (SPI + FIFO) e o modelo para a branch principal.
-- Validar no cinto a 1D CNN treinada no dataset SisFall, que hoje está em branches de desenvolvimento.
-- Implementar o heartbeat: um cinto sem bateria, travado ou fora de alcance é indistinguível de um idoso que está bem. A base deve avisar o cuidador quando os sinais pararem, com mensagem distinta de uma queda.
-- Pareamento pelo botão do cinto; hoje o registro é manual pelo endereço MAC no portal.
+- Implementar o heartbeat: um cinto sem bateria, travado ou fora de alcance é indistinguível de um idoso que está bem. O cinto já informa a bateria à base; falta avisar o cuidador quando as leituras param de chegar.
+- Validar com leave-one-subject-out e outros datasets públicos.
+- Retreinar a CNN com dados gravados pela BMI270 do próprio cinto, incluindo os cancelamentos do usuário como rótulos de “não foi queda”.
+- Desligar o giroscópio para aumentar a autonomia, já que o modelo só com acelerômetro quase não perde desempenho.
+- Cifrar e autenticar os quadros ESP-NOW; hoje o `magic` só filtra tráfego de outros projetos.
+- Substituir a placa perfurada por uma PCB e acrescentar capacitores de desacoplamento.

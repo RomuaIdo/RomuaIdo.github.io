@@ -1,12 +1,12 @@
 ---
 title: Mapeamento urbano de sinalização viária
-summary: Pipeline de detecção orientada (OBB) de sinalização horizontal e elementos urbanos em ortofotos aéreas de alta resolução de Curitiba, em parceria com o IPPUC.
+summary: Detecção orientada (OBB) de sinalização horizontal em ortofotos aéreas de alta resolução de Curitiba, desenvolvida com o IPPUC na Task 4 do AP[x].
 domain: vision
-stack: [Python, YOLO26-OBB, YOLO11-OBB, Ultralytics, rasterio, geopandas, X-AnyLabeling, OpenStreetMap]
+stack: [Python, YOLO26-OBB, YOLO11-OBB, Ultralytics, rasterio, geopandas, shapely, X-AnyLabeling, OpenStreetMap, model.tune]
 start: '2026-06'
 end: '2026-12'
 context: AP[x], projeto de extensão UTFPR + IPPUC, Task 4
-role: Evolução do modelo — levantamento de estudos, estruturação dos ciclos de treino e teste, comparação YOLO11 × YOLO26, augmentation, OSM como pré-anotação e tuning.
+role: Evolução do modelo — levantamento de estudos, ciclos de treino e teste, dataset de sinalização, comparação YOLO11 × YOLO26, busca de hiperparâmetros, detector de 3 classes e revisão assistida pelo modelo.
 team:
   - { name: Omar Zagonel El Laden, url: 'https://gitlab.com/omarelladen', confirmed: true }
   - { name: Chan Hong Lik, confirmed: true }
@@ -17,10 +17,14 @@ order: 2
 
 import detection from '../../../assets/projects/mapeamento-ippuc/detection.png';
 import annotation from '../../../assets/projects/mapeamento-ippuc/annotation.png';
+import curves from '../../../assets/projects/mapeamento-ippuc/training-curves.png';
+import confusion from '../../../assets/projects/mapeamento-ippuc/confusion-matrix.png';
+import examples from '../../../assets/projects/mapeamento-ippuc/test-examples.png';
+import mosaic from '../../../assets/projects/mapeamento-ippuc/test-mosaic.jpg';
 
 ## Contexto e problema
 
-O Instituto de Pesquisa e Planejamento Urbano de Curitiba (IPPUC) mantém ortofotos aéreas de alta resolução da cidade. Inventariar a sinalização horizontal (faixas de pedestre, setas, linhas de retenção) e outros elementos urbanos a partir dessas imagens é um trabalho manual e lento. A Task 4 do AP[x] investiga um pipeline de detecção automática que gere camadas georreferenciadas para o planejamento urbano.
+O Instituto de Pesquisa e Planejamento Urbano de Curitiba (IPPUC) mantém ortofotos aéreas de alta resolução da cidade. Inventariar a sinalização horizontal (faixas de pedestre, marcações de área de conflito e inscrições PARE) a partir dessas imagens é um trabalho manual e lento. A Task 4 do AP[x] investigou um pipeline de detecção automática como passo para gerar camadas georreferenciadas para o planejamento urbano.
 
 ## Arquitetura e decisões técnicas
 
@@ -28,57 +32,109 @@ O Instituto de Pesquisa e Planejamento Urbano de Curitiba (IPPUC) mantém ortofo
  ortofoto (GeoTIFF, 8 cm/px, EPSG:31982)
         |
         v
- máscara de arruamento + tiles  -------->  pré-anotação (modelo + OSM)
- (rasterio)                                          |
-        |                                            v
-        |                                  revisão OBB (X-AnyLabeling)
-        |                                            |
-        |                                            v
-        |                                  treino YOLO11-OBB / YOLO26-OBB
-        v                                            |
- inferência por tile  <------------------------------+
+ máscara de arruamento + tiles (rasterio)
         |
         v
- caixas em pixels --> coordenadas do mapa (transform do raster)
-        |
+ anotação + revisão OBB (X-AnyLabeling) <--------+
+        |                                        |
+        v                                        |
+ montagem do dataset (divisão por blocos)        | rótulos corrigidos,
+        |                                        | depois retreino
+        v                                        |
+ treino YOLO11-OBB / YOLO26-OBB                  |
+        |                                        |
+        v                                        |
+ inferência por tile --> revisão assistida ------+
+        :
+        : planejado
         v
- camada vetorial (geopandas, GeoPackage) --> GIS do IPPUC
+ coordenadas do mapa --> GeoPackage --> GIS do IPPUC
 ```
 
-**Caixas orientadas (OBB) em vez de alinhadas ao eixo.** Faixas e setas aparecem em qualquer ângulo, seguindo a direção das vias. Em volta de uma faixa diagonal, uma caixa alinhada ao eixo engloba muito asfalto e se sobrepõe às vizinhas. A caixa orientada descreve o objeto com quatro vértices e um ângulo.
+**Caixas orientadas (OBB) em vez de alinhadas ao eixo.** As marcações aparecem em qualquer ângulo, seguindo a direção das vias. Em volta de uma faixa diagonal, uma caixa alinhada ao eixo engloba muito asfalto e se sobrepõe às vizinhas. A caixa orientada descreve o objeto com quatro vértices e um ângulo.
 
 **Comparação entre gerações do YOLO.** YOLO11-OBB e YOLO26-OBB foram avaliados no mesmo conjunto anotado, com a mesma validação fixa, para escolher pelo resultado medido e não pela versão mais nova. O projeto adotou o YOLO26-OBB: empata com o YOLO11 no dataset original, aproveita melhor o *data augmentation* e é mais leve.
 
-**Georreferenciamento no fim do pipeline.** A rede trabalha em coordenadas de pixel de cada tile. A conversão para coordenadas do mapa usa a transformação afim do raster (`rasterio`, SIRGAS 2000 / UTM 22S), e as geometrias são montadas com `geopandas` em GeoPackage.
+**Georreferenciamento como última etapa (não implementado).** O nome de cada tile guarda sua posição em pixels na folha, e as folhas têm seus world files (SIRGAS 2000 / UTM 22S). A conversão das caixas para coordenadas do mapa e a exportação em GeoPackage para o GIS do IPPUC ficaram como trabalho futuro.
 
 **OpenStreetMap como pré-anotação, não como rótulo.** As travessias do OSM indicam onde procurar, o modelo propõe as caixas e uma pessoa revisa no X-AnyLabeling. Usado como rótulo direto, o OSM piorou o detector.
 
+**Divisão espacial em vez de aleatória.** Os tiles de 500 px têm 128 px de sobreposição, então uma divisão aleatória colocaria a mesma faixa no treino e no teste. Os tiles são agrupados em blocos de 8 × 8 (cerca de 250 × 250 m), e cada bloco vai inteiro para uma das partes. Os blocos são sorteados 15 mil vezes por semente para se aproximar de 70/15/15 em cada classe, e os tiles cuja sobreposição com um vizinho de outra parte contém uma caixa são descartados (60 tiles).
+
+**Caixas cortadas pela borda mantêm o ângulo.** Uma caixa que sai da imagem é reduzida ao maior retângulo de mesma orientação que cabe no tile, em vez de virar uma caixa alinhada ao eixo.
+
+**Retreino com revisão humana.** O detector nunca rotula dados sozinho. Ele aponta tiles em que vê marcações não anotadas, uma pessoa aceita ou rejeita as propostas no X-AnyLabeling, e o dataset é remontado antes do treino seguinte.
+
 ## Implementação
 
-Minha responsabilidade na Task 4 é a evolução do modelo: levantar estudos sobre detecção orientada em imagens aéreas, estruturar os ciclos de treino e teste e avaliar técnicas que melhorem o desempenho do YOLO26-OBB sobre as ortofotos.
+Minha responsabilidade na Task 4 foi a evolução do modelo: levantar estudos sobre detecção orientada em imagens aéreas, estruturar os ciclos de treino e teste, montar o dataset de sinalização, conduzir as buscas de hiperparâmetros, treinar o detector de 3 classes e estruturar a revisão de falsos positivos assistida pelo modelo.
 
-| Item | Valor |
-|---|---|
-| Resolução da ortofoto | 8 cm por pixel |
-| Tile de treino | 256 × 256 px RGB (≈ 20 × 20 m), com a máscara de arruamento (quadras em preto) |
-| Tiles dos novos lotes | 500 × 500 px (40 × 40 m), passo de 372 px (128 px de sobreposição entre vizinhos) |
-| Classe treinada | faixa de pedestre (`ftp-1` nos novos lotes de anotação) |
-| Classes propostas | setas, inscrições, linhas de retenção, linhas de pista, vagas |
-| Dataset base | 1.106 tiles de treino (840 com faixa, 266 sem) e 393 de validação (164 com faixa, 229 sem, 269 faixas) |
-| Faixa cortada pela borda | vira o retângulo alinhado ao eixo da parte que fica dentro do tile |
-| Modelo adotado | `yolo26n-obb` (2,45 M de parâmetros), AdamW, lr 0,002, *batch* 64, ≈ 10,4 mil iterações |
-| *Augmentation* offline | dataset enriquecido 6× (espelhamentos, rotações de 90° e 270° e uma variante fotométrica por tile) |
-| Ambiente de treino | Google Colab, Tesla T4, Ultralytics 8.4.163 |
+O resto do pipeline foi trabalho da equipe: Omar Zagonel El Laden fez o pipeline de máscara de arruamento e tiles, Chan Hong Lik cuidou da infraestrutura de dados e da inferência, e Nicolas Almeida de Paula avaliou modelos de visão e linguagem (Qwen3-VL e InternVL). A equipe toda anotou e revisou de forma cruzada as 16 folhas.
 
-**Bordas entre tiles.** Os tiles de treino não se sobrepõem, então uma faixa cortada pela borda aparece em dois tiles, e em cada um a caixa é recortada à parte visível. Nos novos lotes de inferência, os 128 px de sobreposição garantem que toda faixa apareça inteira em pelo menos um tile.
+O trabalho passou por dois datasets. O primeiro detector encontrava só faixas de pedestre, no dataset herdado de um projeto anterior (DAN058). O final detecta três classes, em um dataset anotado e revisado pela equipe.
+
+| Item | Detector de faixas (DAN058) | Detector final (sinalização) |
+|---|---|---|
+| Classes | faixa de pedestre | `ftp-1` (faixa zebrada), `mac` (marcação de área de conflito), `pare` (inscrição PARE) |
+| Tiles | 256 × 256 px (≈ 20 × 20 m), sem sobreposição | 500 × 500 px (40 × 40 m), 128 px de sobreposição, treino a 512 px |
+| Dataset | 1.106 tiles de treino e 393 de validação | 16 folhas, 4.157 tiles (920 com marcação): 2.968 treino / 613 validação / 576 teste |
+| Marcação cortada pela borda | retângulo alinhado ao eixo na revisão do OSM | caixa encaixada no tile, mantendo o ângulo |
+| Modelo | `yolo26n-obb`, AdamW, lr 0,002, *batch* 64, ≈ 10,4 mil iterações | `yolo26n-obb`, AdamW, lr 0,001, *batch* 64, 221 épocas (≈ 10,4 mil iterações) |
+| *Augmentation* | offline, 6× (espelhamentos, rotações de 90° e 270°, uma variante fotométrica por tile) | só online (mosaic, mixup, espelhamentos); a busca removeu a rotação |
+
+Os dois usam ortofotos de 8 cm por pixel com a máscara de arruamento aplicada (quadras em preto) e foram treinados no Google Colab, com Tesla T4 e Ultralytics 8.4.163. Os hiperparâmetros do detector final vieram do `model.tune`: 40 tentativas de 22 épocas a 512 px.
+
+Instâncias anotadas por classe no dataset final:
+
+| Classe | Treino | Validação | Teste |
+|---|---|---|---|
+| `ftp-1` | 1.007 | 229 | 208 |
+| `mac` | 182 | 47 | 45 |
+| `pare` | 163 | 35 | 32 |
+
+Outras duas classes foram anotadas, `mae` (56 instâncias) e `mcc` (51), mas tinham poucos exemplos e ficaram fora do treino.
+
+**Bordas entre tiles.** No dataset do DAN058 os tiles não se sobrepõem, então uma faixa cortada pela borda aparece recortada em dois tiles. O dataset final usa tiles de 500 px com 128 px de sobreposição, então toda marcação aparece inteira em pelo menos um tile, e a divisão por blocos mantém tiles sobrepostos na mesma parte.
 
 <Figure src={annotation} alt="Cruzamento em ortofoto com as quadras mascaradas em preto e caixas orientadas sobre as faixas de pedestre no X-AnyLabeling" caption="Revisão de caixas orientadas no X-AnyLabeling, com a máscara de arruamento aplicada." size="md" />
 
-<Figure src={detection} alt="Tile de 256 px com uma caixa orientada sobre uma faixa de pedestre e confiança de 0,91" caption="Detecção do YOLO26-OBB em um tile de 256 px." size="sm" />
+<Figure src={detection} alt="Tile de 256 px com uma caixa orientada sobre uma faixa de pedestre e confiança de 0,91" caption="Detector de faixas (YOLO26-OBB) em um tile de 256 px do DAN058." size="sm" />
 
 ## Resultados e próximos passos
 
-Mesma validação (393 tiles, 269 faixas), mesmo orçamento de treino e mesmo NMS. A métrica por tile responde se o tile tem alguma faixa, com limiar de confiança de 0,25. Os dois modelos usam o dataset enriquecido 6× e AdamW, exceto na linha “sem *augmentation* offline”.
+### Detector final: 3 classes, teste independente
+
+YOLO26n-OBB a 512 px, treinado com os hiperparâmetros encontrados pelo `model.tune` (a melhor tentativa chegou a mAP50-95 de 0,798 na validação, contra 0,787 da configuração anterior). O treino rodou 221 épocas, e os pesos usados são os da época 125, a melhor na validação.
+
+<Figure src={mosaic} width={2000} alt="Duas cópias do mesmo bloco de ortofoto mascarada, lado a lado, com caixas azuis equivalentes sobre as faixas de pedestre" caption="Bloco de teste da folha H10-SO: anotação (esquerda) e previsão do modelo (direita). As caixas azuis são faixas; as áreas em cinza não têm tile." />
+
+| Métrica | Validação | Teste |
+|---|---|---|
+| Precisão | 96,5% | 89,4% |
+| Recall | 92,8% | 93,6% |
+| mAP50 | 97,7% | 93,9% |
+| mAP50-95 | 82,4% | **77,1%** |
+| Inferência por tile (512 px, T4) | — | 2,6 ms |
+
+| Classe (teste) | Instâncias | Precisão | Recall | mAP50-95 |
+|---|---|---|---|---|
+| `ftp-1` (faixa) | 208 | 92% | 96% | 82,8% |
+| `mac` (área de conflito) | 45 | 89% | 98% | 71,6% |
+| `pare` (PARE) | 32 | 87% | 87% | 77,0% |
+
+As faixas são estáveis entre validação e teste (mAP50-95 de 82,7% e 82,8%). A queda no resultado geral vem das classes raras: com 32 inscrições PARE no teste, um único erro move o recall em cerca de 3 pontos. Por tile, só 2 dos 121 tiles de teste com marcação ficaram sem detecção. O erro principal são os falsos positivos: 17 dos 455 tiles de teste vazios receberam uma detecção, quase sempre uma faixa com confiança alta.
+
+**Revisão assistida pelo modelo.** Rodar o detector nos 4.157 tiles apontou 223 com possíveis marcações não anotadas (104 tiles “vazios” com detecções e 119 tiles anotados com uma marcação a mais), a maioria com confiança acima de 0,6. São, em grande parte, faixas reais que faltavam nos rótulos.
+
+<Figure src={examples} width={2000} alt="Grade de tiles de teste em pares, anotação e previsão, com caixas azuis para faixas, laranja para áreas de conflito e vermelhas para inscrições PARE" caption="Tiles de teste em pares: anotação e previsão, com o número de detecções entre parênteses. A última linha tem tiles sem marcação." />
+
+<Figure src={confusion} alt="Matriz de confusão normalizada no teste: 0,97 para ftp-1, 0,98 para mac e 0,84 para pare, sem confusão entre classes" caption="Matriz de confusão no teste. As classes nunca são confundidas entre si; os erros são marcações perdidas (última linha) e detecções no fundo (coluna da direita, como fração de todos os falsos positivos)." size="md" />
+
+<Figure src={curves} width={1800} alt="Curvas de treino ao longo de 221 épocas: perdas à esquerda e precisão, recall, mAP50 e mAP50-95 de validação à direita, com a melhor época marcada em 125" caption="Perdas (esquerda) e métricas de validação (direita) por época. O melhor mAP50-95 está na época 125." />
+
+### Detector de faixas: YOLO11 × YOLO26 no DAN058
+
+Estes números são do detector anterior, de uma classe, em tiles de 256 px. Mesma validação (393 tiles, 269 faixas), mesmo orçamento de treino e mesmo NMS. A métrica por tile responde se o tile tem alguma faixa, com limiar de confiança de 0,25. Os dois modelos usam o dataset enriquecido 6× e AdamW, exceto na linha “sem *augmentation* offline”.
 
 | Métrica | YOLO11n-OBB | YOLO26n-OBB |
 |---|---|---|
@@ -91,7 +147,7 @@ Mesma validação (393 tiles, 269 faixas), mesmo orçamento de treino e mesmo NM
 | Parâmetros | 2,65 M | **2,45 M** |
 | Inferência por tile (256 px, T4) | 1,6 ms | **1,4 ms** |
 
-Evolução do modelo adotado:
+Evolução do detector de faixas, na mesma validação do DAN058:
 
 | Etapa | mAP50-95 | F1 por tile |
 |---|---|---|
@@ -100,12 +156,20 @@ Evolução do modelo adotado:
 | + treinar mais (≈ 10,4 mil iterações) | 82,4% | 91,5% |
 | + *augmentation* offline completo (mesmas iterações) | **83,7%** | **94,2%** |
 
-Com recall de 99,4% por tile, o modelo já serve para pré-anotar novas áreas: a revisão humana só confirma ou ajusta as caixas propostas. Na revisão dos tiles do OSM, 100% das travessias confirmadas pelo modelo eram faixas reais, e a caixa do modelo tinha IoU mediano de 0,97 com a caixa corrigida.
+Com recall de 99,4% por tile, esse modelo já servia para pré-anotar novas áreas, com uma pessoa confirmando ou ajustando as caixas. Na revisão dos tiles do OSM, 100% das travessias confirmadas pelo modelo eram faixas reais, e a caixa do modelo tinha IoU mediano de 0,97 com a caixa corrigida.
 
-Próximos passos:
+**Busca de hiperparâmetros.** Em treinos curtos, a busca chegou a mAP50-95 de 0,787 contra 0,735 da configuração de referência (ganhos de box e cls maiores, pouca rotação, sem mixup). Em um retreino de duração completa, a configuração ajustada chegou a 0,811 contra 0,806, mas o treino parou antes do fim e só uma semente foi avaliada, então o ganho não foi confirmado.
 
-- Montar o dataset de novas folhas (F14, F15, H10, H11) com pré-anotação do modelo e revisão no X-AnyLabeling.
-- Confirmar no treino completo o ganho da busca automática de hiperparâmetros (`model.tune`), que chegou a mAP50-95 de 0,787 contra 0,735 da configuração atual em treinos curtos.
-- Incluir negativos difíceis (áreas zebradas, telhados listrados, vagas).
-- Anotar as próximas classes de sinalização horizontal.
-- Medir o desempenho em ortofoto inteira de área não vista e exportar a camada vetorial para o GIS do IPPUC.
+### Limitações
+
+- As classes raras (32 inscrições PARE e 6 `mcc` no teste) ainda dão métricas instáveis.
+- Todas as métricas são por tile; a avaliação de ponta a ponta em folha inteira não foi feita.
+- As ortofotos são de 2019, então marcações repintadas ou removidas depois não aparecem.
+
+### Trabalhos futuros
+
+- Revisar os 223 tiles apontados pelo modelo e retreinar.
+- Coletar mais exemplos de `mae` e `mcc` e treinar o detector de 5 classes.
+- Conectar a detecção, o NMS de polígonos e o filtro por VLM ao pipeline de tiles e exportar um GeoPackage em EPSG:31982.
+- Medir o desempenho de ponta a ponta em uma folha de ortofoto não vista e validar no QGIS.
+- Exportar o modelo para OpenVINO INT8, para inferência em CPU.

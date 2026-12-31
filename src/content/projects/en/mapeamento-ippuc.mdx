@@ -1,12 +1,12 @@
 ---
 title: Urban road marking mapping
-summary: Oriented bounding box (OBB) detection pipeline for road markings and urban elements in high-resolution aerial orthophotos of Curitiba, in partnership with IPPUC.
+summary: Oriented bounding box (OBB) detection of road markings in high-resolution aerial orthophotos of Curitiba, developed with IPPUC in AP[x] Task 4.
 domain: vision
-stack: [Python, YOLO26-OBB, YOLO11-OBB, Ultralytics, rasterio, geopandas, X-AnyLabeling, OpenStreetMap]
+stack: [Python, YOLO26-OBB, YOLO11-OBB, Ultralytics, rasterio, geopandas, shapely, X-AnyLabeling, OpenStreetMap, model.tune]
 start: '2026-06'
 end: '2026-12'
 context: AP[x], UTFPR + IPPUC outreach project, Task 4
-role: Model evolution — literature review, structuring of training and testing cycles, YOLO11 × YOLO26 comparison, augmentation, OSM as pre-annotation, and tuning.
+role: Model evolution — literature review, training and testing cycles, road-marking dataset, YOLO11 × YOLO26 comparison, hyperparameter search, 3-class detector, and model-assisted review.
 team:
   - { name: Omar Zagonel El Laden, url: 'https://gitlab.com/omarelladen', confirmed: true }
   - { name: Chan Hong Lik, confirmed: true }
@@ -17,10 +17,14 @@ order: 2
 
 import detection from '../../../assets/projects/mapeamento-ippuc/detection.png';
 import annotation from '../../../assets/projects/mapeamento-ippuc/annotation.png';
+import curves from '../../../assets/projects/mapeamento-ippuc/training-curves.png';
+import confusion from '../../../assets/projects/mapeamento-ippuc/confusion-matrix.png';
+import examples from '../../../assets/projects/mapeamento-ippuc/test-examples.png';
+import mosaic from '../../../assets/projects/mapeamento-ippuc/test-mosaic.jpg';
 
 ## Context and problem
 
-The Curitiba Urban Planning and Research Institute (IPPUC) maintains high-resolution aerial orthophotos of the city. Inventorying road markings (crosswalks, arrows, stop lines) and other urban elements from these images is slow, manual work. Task 4 of AP[x] investigates an automatic detection pipeline that produces georeferenced layers for urban planning.
+The Curitiba Urban Planning and Research Institute (IPPUC) maintains high-resolution aerial orthophotos of the city. Inventorying road markings (crosswalks, conflict-area markings, and STOP inscriptions) from these images is slow, manual work. Task 4 of AP[x] investigated an automatic detection pipeline as a step toward georeferenced layers for urban planning.
 
 ## Architecture and technical decisions
 
@@ -28,57 +32,109 @@ The Curitiba Urban Planning and Research Institute (IPPUC) maintains high-resolu
  orthophoto (GeoTIFF, 8 cm/px, EPSG:31982)
         |
         v
- road mask + tiles  ------------------->  pre-annotation (model + OSM)
- (rasterio)                                          |
-        |                                            v
-        |                                  OBB review (X-AnyLabeling)
-        |                                            |
-        |                                            v
-        |                                  YOLO11-OBB / YOLO26-OBB training
-        v                                            |
- per-tile inference  <-------------------------------+
+ road mask + tiles (rasterio)
         |
         v
- pixel boxes --> map coordinates (raster transform)
-        |
+ annotation + OBB review (X-AnyLabeling) <-------+
+        |                                        |
+        v                                        |
+ dataset build (block-based split)               | corrected labels,
+        |                                        | then retraining
+        v                                        |
+ YOLO11-OBB / YOLO26-OBB training                |
+        |                                        |
+        v                                        |
+ per-tile inference --> model-assisted review ---+
+        :
+        : planned
         v
- vector layer (geopandas, GeoPackage) --> IPPUC GIS
+ map coordinates --> GeoPackage --> IPPUC GIS
 ```
 
-**Oriented boxes (OBB) instead of axis-aligned.** Crosswalks and arrows appear at any angle, following the direction of the roads. An axis-aligned box around a diagonal crosswalk encloses a lot of asphalt and overlaps its neighbors. The oriented box describes the object with four vertices and an angle.
+**Oriented boxes (OBB) instead of axis-aligned.** Road markings appear at any angle, following the direction of the roads. An axis-aligned box around a diagonal crosswalk encloses a lot of asphalt and overlaps its neighbors. The oriented box describes the object with four vertices and an angle.
 
 **Comparison across YOLO generations.** YOLO11-OBB and YOLO26-OBB were evaluated on the same annotated set, with the same fixed validation split, to choose by measured result and not by the newest version. The project adopted YOLO26-OBB: it ties with YOLO11 on the original dataset, makes better use of *data augmentation*, and is lighter.
 
-**Georeferencing at the end of the pipeline.** The network works in pixel coordinates of each tile. The conversion to map coordinates uses the raster's affine transform (`rasterio`, SIRGAS 2000 / UTM 22S), and the geometries are assembled with `geopandas` into a GeoPackage.
+**Georeferencing as the last step (not implemented).** Each tile name stores its pixel position in the sheet, and the sheets carry their world files (SIRGAS 2000 / UTM 22S). The conversion of the boxes to map coordinates and the GeoPackage export for the IPPUC GIS were left as future work.
 
 **OpenStreetMap as pre-annotation, not as a label.** OSM crossings indicate where to look, the model proposes the boxes, and a person reviews them in X-AnyLabeling. Used directly as labels, OSM made the detector worse.
 
+**Spatial split instead of a random split.** The 500 px tiles overlap by 128 px, so a random split would place the same crosswalk in training and test. Tiles are grouped into 8 × 8 blocks (about 250 × 250 m) and each block goes entirely to one split. The blocks are drawn 15,000 times per seed to approach 70/15/15 in every class, and tiles whose overlap with a neighbor from another split contains a box are dropped (60 tiles).
+
+**Boxes cut by the tile border keep their angle.** A box that leaves the image is shrunk to the largest rectangle with the same orientation that fits inside the tile, instead of being replaced by an axis-aligned box.
+
+**Human-in-the-loop retraining.** The detector never labels data on its own. It flags tiles where it sees unannotated markings, a person accepts or rejects the proposals in X-AnyLabeling, and the dataset is rebuilt before the next training.
+
 ## Implementation
 
-My responsibility in Task 4 is the evolution of the model: reviewing studies on oriented detection in aerial imagery, structuring the training and testing cycles, and evaluating techniques that improve YOLO26-OBB performance on the orthophotos.
+My responsibility in Task 4 was the evolution of the model: reviewing studies on oriented detection in aerial imagery, structuring the training and testing cycles, building the road-marking dataset, running the hyperparameter searches, training the 3-class detector, and setting up the model-assisted review of false positives.
 
-| Item | Value |
-|---|---|
-| Orthophoto resolution | 8 cm per pixel |
-| Training tile | 256 × 256 px RGB (≈ 20 × 20 m), with the road mask (blocks in black) |
-| Tiles in the new batches | 500 × 500 px (40 × 40 m), stride of 372 px (128 px of overlap between neighbors) |
-| Trained class | crosswalk (`ftp-1` in the new annotation batches) |
-| Proposed classes | arrows, inscriptions, stop lines, lane lines, parking spots |
-| Base dataset | 1,106 training tiles (840 with a crosswalk, 266 without) and 393 validation tiles (164 with a crosswalk, 229 without, 269 crosswalks) |
-| Crosswalk cut by the border | becomes the axis-aligned rectangle of the part that stays inside the tile |
-| Adopted model | `yolo26n-obb` (2.45 M parameters), AdamW, lr 0.002, batch 64, ≈ 10.4 thousand iterations |
-| Offline *augmentation* | dataset enriched 6× (flips, 90° and 270° rotations, and one photometric variant per tile) |
-| Training environment | Google Colab, Tesla T4, Ultralytics 8.4.163 |
+The rest of the pipeline was the team's work: Omar Zagonel El Laden built the road mask and tiling pipeline, Chan Hong Lik worked on data infrastructure and inference, and Nicolas Almeida de Paula evaluated vision-language models (Qwen3-VL and InternVL). The whole team annotated and cross-reviewed the 16 sheets.
 
-**Tile borders.** The training tiles do not overlap, so a crosswalk cut by the border appears in two tiles, and in each one the box is clipped to the visible part. In the new inference batches, the 128 px of overlap ensures that every crosswalk appears whole in at least one tile.
+The work went through two datasets. The first detector found only crosswalks, on the dataset inherited from an earlier project (DAN058). The final one detects three classes, on a dataset annotated and reviewed by the team.
+
+| Item | Crosswalk detector (DAN058) | Final detector (road markings) |
+|---|---|---|
+| Classes | crosswalk | `ftp-1` (zebra crosswalk), `mac` (conflict-area marking), `pare` (STOP inscription) |
+| Tiles | 256 × 256 px (≈ 20 × 20 m), no overlap | 500 × 500 px (40 × 40 m), 128 px of overlap, trained at 512 px |
+| Dataset | 1,106 training and 393 validation tiles | 16 sheets, 4,157 tiles (920 with markings): 2,968 train / 613 validation / 576 test |
+| Marking cut by the border | axis-aligned rectangle in the OSM review | box fitted inside the tile, keeping its angle |
+| Model | `yolo26n-obb`, AdamW, lr 0.002, batch 64, ≈ 10.4 thousand iterations | `yolo26n-obb`, AdamW, lr 0.001, batch 64, 221 epochs (≈ 10.4 thousand iterations) |
+| *Augmentation* | offline, 6× (flips, 90° and 270° rotations, one photometric variant per tile) | online only (mosaic, mixup, flips); the search removed rotation |
+
+Both use orthophotos at 8 cm per pixel with the road mask applied (blocks in black), and were trained on Google Colab with a Tesla T4 and Ultralytics 8.4.163. The hyperparameters of the final detector came from `model.tune`: 40 trials of 22 epochs at 512 px.
+
+Annotated instances per class in the final dataset:
+
+| Class | Train | Validation | Test |
+|---|---|---|---|
+| `ftp-1` | 1,007 | 229 | 208 |
+| `mac` | 182 | 47 | 45 |
+| `pare` | 163 | 35 | 32 |
+
+Two more classes were annotated, `mae` (56 instances) and `mcc` (51), but they had too few examples and were left out of training.
+
+**Tile borders.** In the DAN058 dataset the tiles do not overlap, so a crosswalk cut by the border appears clipped in two tiles. The final dataset uses 500 px tiles with 128 px of overlap, so every marking appears whole in at least one tile, and the block-based split keeps overlapping tiles in the same split.
 
 <Figure src={annotation} alt="Intersection in an orthophoto with the blocks masked in black and oriented boxes over the crosswalks in X-AnyLabeling" caption="Review of oriented boxes in X-AnyLabeling, with the road mask applied." size="md" />
 
-<Figure src={detection} alt="256 px tile with an oriented box over a crosswalk and a confidence of 0.91" caption="YOLO26-OBB detection on a 256 px tile." size="sm" />
+<Figure src={detection} alt="256 px tile with an oriented box over a crosswalk and a confidence of 0.91" caption="Crosswalk detector (YOLO26-OBB) on a 256 px tile from DAN058." size="sm" />
 
 ## Results and next steps
 
-Same validation (393 tiles, 269 crosswalks), same training budget, and same NMS. The per-tile metric answers whether the tile has any crosswalk, with a confidence threshold of 0.25. Both models use the 6× enriched dataset and AdamW, except in the "without offline *augmentation*" row.
+### Final detector: 3 classes, independent test set
+
+YOLO26n-OBB at 512 px, trained with the hyperparameters found by `model.tune` (the best trial reached 0.798 mAP50-95 on validation, against 0.787 for the previous configuration). Training ran for 221 epochs, and the weights come from epoch 125, the best one on validation.
+
+<Figure src={mosaic} width={2000} alt="Two copies of the same masked orthophoto block side by side, with matching blue boxes over the crosswalks" caption="Test block from sheet H10-SO: annotation (left) and model prediction (right). Blue boxes are crosswalks; gray areas have no tile." />
+
+| Metric | Validation | Test |
+|---|---|---|
+| Precision | 96.5% | 89.4% |
+| Recall | 92.8% | 93.6% |
+| mAP50 | 97.7% | 93.9% |
+| mAP50-95 | 82.4% | **77.1%** |
+| Inference per tile (512 px, T4) | — | 2.6 ms |
+
+| Class (test) | Instances | Precision | Recall | mAP50-95 |
+|---|---|---|---|---|
+| `ftp-1` (crosswalk) | 208 | 92% | 96% | 82.8% |
+| `mac` (conflict area) | 45 | 89% | 98% | 71.6% |
+| `pare` (STOP) | 32 | 87% | 87% | 77.0% |
+
+Crosswalks are stable between validation and test (82.7% and 82.8% mAP50-95). The drop in the overall score comes from the rare classes: with 32 STOP inscriptions in the test set, a single miss moves recall by about 3 points. Per tile, only 2 of the 121 test tiles with markings got no detection. The main error is false positives: 17 of the 455 empty test tiles received a detection, almost always a crosswalk with high confidence.
+
+**Model-assisted review.** Running the detector on all 4,157 tiles flagged 223 with possible unannotated markings (104 "empty" tiles with detections and 119 annotated tiles with an extra marking), mostly with confidence above 0.6. They are largely real crosswalks missing from the labels.
+
+<Figure src={examples} width={2000} alt="Grid of test tiles in pairs, annotation and prediction, with blue boxes for crosswalks, orange for conflict areas and red for STOP inscriptions" caption="Test tiles in pairs: annotation (anotação) and prediction (previsão), with the number of detections in parentheses. The last row has tiles without markings." />
+
+<Figure src={confusion} alt="Normalized confusion matrix on the test set: 0.97 for ftp-1, 0.98 for mac and 0.84 for pare, with no confusion between classes" caption="Confusion matrix on the test set. The classes are never confused with each other; the errors are misses (bottom row) and detections on background (right column, as a share of all false positives)." size="md" />
+
+<Figure src={curves} width={1800} alt="Training curves over 221 epochs: losses on the left, and validation precision, recall, mAP50 and mAP50-95 on the right, with the best epoch marked at 125" caption="Losses (left) and validation metrics (right) per epoch. The best mAP50-95 is at epoch 125." />
+
+### Crosswalk detector: YOLO11 × YOLO26 on DAN058
+
+These numbers are from the earlier single-class detector, on 256 px tiles. Same validation (393 tiles, 269 crosswalks), same training budget, and same NMS. The per-tile metric answers whether the tile has any crosswalk, with a confidence threshold of 0.25. Both models use the 6× enriched dataset and AdamW, except in the "without offline *augmentation*" row.
 
 | Metric | YOLO11n-OBB | YOLO26n-OBB |
 |---|---|---|
@@ -91,7 +147,7 @@ Same validation (393 tiles, 269 crosswalks), same training budget, and same NMS.
 | Parameters | 2.65 M | **2.45 M** |
 | Inference per tile (256 px, T4) | 1.6 ms | **1.4 ms** |
 
-Evolution of the adopted model:
+Evolution of the crosswalk detector, on the same DAN058 validation:
 
 | Step | mAP50-95 | Per-tile F1 |
 |---|---|---|
@@ -100,12 +156,20 @@ Evolution of the adopted model:
 | + longer training (≈ 10.4 thousand iterations) | 82.4% | 91.5% |
 | + full offline *augmentation* (same iterations) | **83.7%** | **94.2%** |
 
-With a per-tile recall of 99.4%, the model is already usable for pre-annotating new areas: human review only confirms or adjusts the proposed boxes. In the review of the OSM tiles, 100% of the crossings confirmed by the model were real crosswalks, and the model's box had a median IoU of 0.97 with the corrected box.
+With a per-tile recall of 99.4%, this model was good enough to pre-annotate new areas, with a person confirming or adjusting the boxes. In the review of the OSM tiles, 100% of the crossings confirmed by the model were real crosswalks, and the model's box had a median IoU of 0.97 with the corrected box.
 
-Next steps:
+**Hyperparameter search.** In short runs, the search reached 0.787 mAP50-95 against 0.735 for the baseline (higher box and cls gains, little rotation, no mixup). In a full-length retrain the tuned configuration reached 0.811 against 0.806, but the run stopped before the end and only one seed was evaluated, so the gain was not confirmed.
 
-- Build the dataset of new sheets (F14, F15, H10, H11) with model pre-annotation and review in X-AnyLabeling.
-- Confirm in full training the gain from automatic hyperparameter search (`model.tune`), which reached an mAP50-95 of 0.787 against 0.735 for the current configuration in short runs.
-- Include hard negatives (zebra-striped areas, striped roofs, parking spots).
-- Annotate the next road marking classes.
-- Measure performance on a full orthophoto of an unseen area and export the vector layer to the IPPUC GIS.
+### Limitations
+
+- Rare classes (32 STOP inscriptions and 6 `mcc` in the test set) still give unstable metrics.
+- All metrics are per tile; the full-sheet, end-to-end evaluation was not done.
+- The orthophotos are from 2019, so markings repainted or removed later are not reflected.
+
+### Future work
+
+- Review the 223 tiles flagged by the model and retrain.
+- Collect more examples of `mae` and `mcc` and train the 5-class detector.
+- Connect detection, polygon NMS, and the VLM filter to the tiling pipeline and export a GeoPackage in EPSG:31982.
+- Measure performance end to end on an unseen orthophoto sheet and validate it in QGIS.
+- Export the model to OpenVINO INT8 for CPU inference.

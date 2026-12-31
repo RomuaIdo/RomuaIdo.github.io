@@ -2,11 +2,11 @@
 title: Cinto Alerta
 summary: Wearable belt that detects elderly falls on the device itself and alerts a caregiver through Telegram, without depending on the home Wi-Fi on the user's side.
 domain: embedded
-stack: [ESP32-S3, C++, PlatformIO, TinyML, BMI270, SPI, ESP-NOW, FreeRTOS, LittleFS, Telegram Bot API]
+stack: [ESP32-S3, C++, PlatformIO, TinyML, CNN, BMI270, SPI, Light sleep, ESP-NOW, FreeRTOS, LittleFS, Telegram Bot API, Unity]
 start: '2026-09'
 end: '2026-12'
 context: Oficinas de Integração 2, Computer Engineering, UTFPR
-role: Base station (master) firmware — web configuration UI, ESP-NOW reception, Telegram alerts, and a resend queue persisted in LittleFS.
+role: Firmware for both the base and the belt, including the embedded AI — web configuration UI, Telegram alerts and persistent resend queue on the base; ESP-NOW pairing, BMI270 sampling and on-device fall detection on the belt.
 team:
   - { name: Rafael de Andrade Fernandes, github: Rafael-de-Andrade-Fernandes, confirmed: true }
   - { name: Arthur Gabriel Pellegrini Heberle, github: Arthur-Heberle, confirmed: true }
@@ -15,14 +15,27 @@ repos:
 order: 1
 ---
 
+import belt from '../../../assets/projects/cinto-alerta/belt.jpg';
+import base from '../../../assets/projects/cinto-alerta/base.jpg';
+import beltInside from '../../../assets/projects/cinto-alerta/belt-inside.jpg';
+import case3d from '../../../assets/projects/cinto-alerta/case-3d.png';
+import schematic from '../../../assets/projects/cinto-alerta/schematic.png';
+import portal from '../../../assets/projects/cinto-alerta/portal-alert.jpg';
+import telegram from '../../../assets/projects/cinto-alerta/telegram.jpg';
+
 ## Context and problem
 
 The severity of a fall in elderly people depends less on the impact and more on the **time until help arrives**. Someone who falls alone at home and cannot get up may spend hours on the floor. Calling for help by phone fails precisely in the worst cases: loss of consciousness, a broken hip, or the phone in another room.
 
 Cinto Alerta is an academic prototype with two nodes:
 
-- **Belt** (ESP32-S3 SuperMini, battery powered): reads an IMU, classifies the motion on the device itself and, on a fall, vibrates and lights an LED for a few seconds before sending the alert.
-- **Base** (ESP32-S3-DevKitC-1 N16R8, plugged into the wall): receives the alert over ESP-NOW and notifies caregivers through Telegram.
+- **Belt** (ESP32-S3 SuperMini, 500 mAh LiPo): a BMI270 IMU samples into its own FIFO while the ESP32-S3 light-sleeps. A cheap heuristic picks candidate windows and a 1D CNN confirms the fall on the device; then the belt vibrates, beeps, and blinks red for 5 s before sending the alert.
+- **Base** (ESP32-S3-DevKitC-1 N16R8, plugged into the wall): receives the alert over ESP-NOW and notifies caregivers through Telegram, and lists every alert with its delivery status.
+
+<div class="grid gap-x-4 sm:grid-cols-2">
+<Figure src={belt} alt="White 3D-printed case threaded onto a black belt, on a workbench" caption="Belt: the case slides onto the wearer's own belt." />
+<Figure src={base} alt="Base station in a black wall-plug enclosure, plugged into a power strip, with a green LED on" caption="Base: plugs straight into the outlet." />
+</div>
 
 It is not a medical device: there is no clinical validation, and the training data comes from falls simulated by young adults.
 
@@ -31,9 +44,9 @@ It is not a medical device: there is no clinical validation, and the training da
 ```ascii title="System overview"
 +--------------------+   ESP-NOW (direct radio)  +----------------------+
 |        BELT        | ------------------------> |         BASE         |
-| ESP32-S3 SuperMini |   Alert / AlertAck        | ESP32-S3 N16R8       |
-| BMI270 (SPI, FIFO) |                           | AP+STA, web portal   |
-| 1D CNN (TinyML)    |                           | queue in LittleFS    |
+| ESP32-S3 SuperMini |   Alert / AlertAck /      | ESP32-S3 N16R8       |
+| BMI270 (SPI, FIFO) |   BatteryStatus           | AP+STA, web portal   |
+| heuristic + 1D CNN |                           | queue in LittleFS    |
 +--------------------+                           +----------+-----------+
                                                             | HTTPS
                                                             v
@@ -44,25 +57,38 @@ It is not a medical device: there is no clinical validation, and the training da
 
 **Waist, not wrist.** The initial idea was a watch. The wrist moves independently of the body: slapping a table, clapping, or taking the watch off produce signatures similar to a fall. The waist follows the center of mass and only really moves when the whole body moves.
 
-**Cancellation window.** Telling "fell" apart from "sat down quickly on the couch" is still an unsolved problem. The window turns a critical false alarm into a button press, and each cancellation is a real "not a fall" example for improving the model.
+**Cancellation window.** Telling "fell" apart from "sat down quickly on the couch" is still an unsolved problem. A 5 s window turns a critical false alarm into a button press, and each cancellation is a real "not a fall" example for improving the model. It started at 10 s and was cut in half to reduce latency.
 
 **ESP-NOW instead of the home Wi-Fi.** The belt talks directly to the base. Since only the base knows the router's channel, pairing starts at the belt, which scans channels 1 to 13 with a broadcast `PairRequest` and locks onto the channel where it heard the base. The base only stores the belt after a `PairConfirm`.
 
-**IMU over SPI with FIFO.** The IMU in use is the Bosch **BMI270**, read over `SPI` with a FIFO interrupt: the sensor accumulates samples and the ESP32-S3 reads them in bursts, instead of waking up for every sample. The integration is in development branches and has not reached the main branch yet, which keeps the previous driver, an MPU-6050 over `I2C`.
+**IMU over SPI with FIFO.** The belt started with an MPU-6050, but its FIFO misaligns when it overflows and cannot hold 2 s of accelerometer and gyroscope data at 50 Hz. The project moved to the Bosch **BMI270** (`SPI`, 2 KB FIFO, about 3.4 s of samples). While the wearer is still, the ESP32-S3 light-sleeps until the BMI270's any-motion interrupt (INT1) wakes it. During movement, it wakes on a 1 s timer, drains the FIFO, and evaluates 2 s windows. In a simulation on SisFall, this kept detection identical and cut awake time during movement from about 52% to about 1.4%.
 
-**Always-available base.** The base runs in AP+STA mode: it keeps its own network (`CintoAlerta-Master`) for configuration from a phone and, at the same time, connects to the router to reach Telegram.
+**Two-stage decision.** The BMI270's any-motion threshold tops out near 1 g and the sensor has no high-g feature, so the first filter runs on the ESP32-S3: an impact of at least 1.6 g and an orientation change of at least 40° over the window. It is tuned not to miss falls, and lets through 21% of the daily activities of the test subjects. A 1D CNN with 2,137 parameters (about 67k MACs and 5 ms on the ESP32-S3, in plain C++ with no ML library) then removes the false candidates. Its inputs do not depend on orientation ($|a|$, $a$ along and across the initial gravity, $|\omega|$), so the belt can sit in any position.
+
+**Always-available base.** The base runs in AP+STA mode: it keeps its own network (`CintoAlerta-Master`) for configuration from a phone and, at the same time, connects to the router to reach Telegram. On the home network, the page also answers at `cintoalerta.local`.
 
 ## Implementation
 
-My part is the base firmware, a PlatformIO project (Arduino framework) organized by responsibility:
+The complete system, belt and base, is on the repository's `main` branch.
+
+The three of us shared the firmware, electronics, model, and mechanics. I worked on the firmware of both nodes, including the embedded AI. On the base, that covers the web interface, Telegram delivery, and the persistent queue. On the belt, it covers pairing, BMI270 sampling with light sleep, and fall detection with the heuristic and the CNN.
+
+### Base firmware
+
+A PlatformIO project (Arduino framework) organized by responsibility:
 
 | Layer | Responsibility |
 |---|---|
 | `App/AppController` | Coordinates Wi-Fi, NTP, the alert queue, Telegram delivery, and the portal |
-| `Web/WebPortal` | HTTP server and API for the configuration page, served from LittleFS |
+| `Web/WebPortal` | HTTP server and API for the configuration page, served from LittleFS; alert list with delivery status |
 | `Network/EspNowTransceiver`, `PairingService` | ESP-NOW reception and the pairing state machine |
+| `Network/WifiPolicy` | Reconnects only when the saved network shows up in a scan; handles timeouts, hidden networks, and wrong passwords |
 | `Messaging/TelegramTask` | Asynchronous delivery in FreeRTOS tasks (up to 2 concurrent) |
 | `Storage/CallQueueStorage`, `ConfigStorage` | Resend queue and `config.json` persisted in LittleFS |
+| `Domain/AlertLog` | Alert history shown on the portal, with per-recipient status |
+| `Util/StatusLed` | Onboard RGB LED: Wi-Fi disconnected, connecting, connected |
+
+<Figure src={portal} alt="Base station page with an alert received at 06:42:00 PM and sent on Telegram at 06:42:03 PM, above the list of registered belts" caption="Page served by the base: alert received at 6:42:00 PM and delivered to Telegram at 6:42:03 PM." size="md" />
 
 ### Protocol
 
@@ -72,13 +98,13 @@ Every frame starts with a packed 7-byte header, shared between belt and base:
 #pragma pack(push, 1)
 struct Header {
     uint32_t magic;     // 0x42454C54, "BELT"
-    MessageType type;   // PairRequest, PairWait, PairAccept, PairConfirm, Alert, AlertAck
+    MessageType type;   // PairRequest, PairWait, PairAccept, PairConfirm, Alert, AlertAck, BatteryStatus
     uint16_t seq;       // replies echo the seq they answer
 };
 #pragma pack(pop)
 ```
 
-Frames with an unexpected `magic`, type, or size are discarded. The belt resends an `Alert` with the same `seq` until it receives the matching `AlertAck`.
+Frames with an unexpected `magic`, type, or size are discarded. The belt resends an `Alert` with the same `seq` until it receives the matching `AlertAck`, up to 10 attempts. `PairAccept` carries the base's Wi-Fi channel; `BatteryStatus` carries the charge (%) and voltage (mV) after every battery reading, so the portal shows each belt's battery.
 
 ### Resend queue
 
@@ -90,27 +116,61 @@ $$
 
 400 or 403 responses discard only the affected chat, without blocking the other recipients.
 
+<Figure src={telegram} alt="Telegram conversation with the Cinto Alerta bot showing a series of test fall alerts from two belts" caption="Alerts from the two prototype belts arriving on Telegram during tests (messages in Portuguese)." size="md" />
+
+### Belt firmware
+
+The detection pipeline runs entirely on the belt. The CNN is trained in PyTorch, and a script exports its weights to a C++ header after checking that they reproduce the Python probabilities. Training only uses windows the firmware would actually deliver, by simulating the any-motion trigger, the FIFO reads, and the heuristic over each SisFall recording.
+
+A single table drives the LED, buzzer, and vibration in each state, with priority fall > alert > pairing > low battery > idle. The belt never light-sleeps with the motor or buzzer on, and a watchdog resets it with every output off if the loop hangs.
+
+<Figure src={schematic} alt="Belt schematic: ESP32-S3 Super Mini, BMI270 over SPI, buzzer and vibration motor switched by PN2222 transistors, two buttons, and a battery voltage divider" caption="Belt schematic." />
+
+<div class="grid items-start gap-x-4 sm:grid-cols-2">
+<Figure src={beltInside} alt="Open belt case with the ESP32-S3 Super Mini, the BMI270 module, and the buzzer on a perfboard, next to the LiPo battery" caption="Circuit on a 4 × 6 cm perfboard." />
+<Figure src={case3d} alt="3D model of the case base, with four insert columns, a USB-C notch, and side slots for the belt" caption="Case modeled for 3D printing in PETG." />
+</div>
+
 ### Tests
 
 Domain, storage, network, and messaging have Unity suites that run on the board (`pio test`), including persistence tests that write to flash and reboot tests. The web interface can be opened without hardware with `?mock`, which simulates the firmware API.
 
-<MediaPlaceholder what="Photo of the prototype: belt and base station" note="Bench photo to be added." />
+The belt has its own suites: the fall pipeline is checked against the Python results on SisFall windows (heuristic and CNN outputs, orientation invariance, inference time), alongside tests for the fall detector, fall countdown, state handler, pairing, and battery monitor.
 
-<MediaPlaceholder what="Screenshot of the configuration page on a phone" note="Screenshot of the portal served by the base (192.168.4.1)." ratio="9 / 16" />
+### A misleading failure
+
+After some falls, the motor and buzzer stayed on. It looked like a firmware race and then like a brown-out; watchdog crash logs narrowed it down, and the real cause was a defective transistor. The firmware fixes made along the way stayed in.
 
 ## Results and next steps
 
-Metrics not yet published:
+**Offline, on SisFall.** Split by subject, with 8 test subjects the model never saw. Percentage of recordings that would raise an alert:
 
-| Metric | Value |
-|---|---|
-| Model accuracy / sensitivity (SisFall) | _TBD_ |
-| Latency from fall to Telegram message | _TBD_ |
-| Belt battery life | _TBD_ |
+| Configuration | Falls alerted | Daily activities alerted |
+|---|---|---|
+| Heuristic only | 100% | 21.0% |
+| Heuristic + CNN (accelerometer + gyroscope) | **100%** | **1.4%** |
+| Heuristic + CNN (accelerometer only) | 99.5% | 1.6% |
+
+**On the prototype.**
+
+| Metric | Target | Result |
+|---|---|---|
+| Simulated falls detected | ≥ 90% | 100% |
+| Activities correctly ignored | ≥ 95% | 96% |
+| False alarms in continuous use | ≤ 2 per day | 2 over a weekend |
+| Latency to Telegram | < 60 s | 5 s cancellation window + ≈ 3 s from base to Telegram |
+| Battery life | ≥ 48 h | 56 h |
+| Idle current | — | 1.5 mA |
+| ESP-NOW range | — | 35 m |
+| Base back after a power cut | < 5 s | 4 s |
+
+Falls were simulated by team members on a mattress, a couch, and the floor; validation with elderly users in real conditions is still open.
 
 Next steps:
 
-- Bring the BMI270 integration (SPI + FIFO) and the model to the main branch.
-- Validate on the belt the 1D CNN trained on the SisFall dataset, which is currently in development branches.
-- Implement the heartbeat: a belt with a dead battery, frozen, or out of range is indistinguishable from an elderly person who is fine. The base should warn the caregiver when the signals stop, with a message distinct from a fall.
-- Pairing through the belt button; today registration is manual, by MAC address in the portal.
+- Implement the heartbeat: a belt with a dead battery, frozen, or out of range is indistinguishable from an elderly person who is fine. The belt already reports its battery to the base; the missing piece is warning the caregiver when the reports stop.
+- Validate with leave-one-subject-out and other public datasets.
+- Retrain the CNN with data recorded by the belt's own BMI270, including user cancellations as "not a fall" labels.
+- Turn off the gyroscope to extend battery life, since the accelerometer-only model loses almost nothing.
+- Encrypt and authenticate ESP-NOW frames; today the `magic` only filters out foreign traffic.
+- Replace the perfboard with a PCB and add decoupling capacitors.
