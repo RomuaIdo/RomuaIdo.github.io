@@ -50,6 +50,7 @@ Add an MDX file to `src/content/projects/pt/` and/or `src/content/projects/en/`.
 | `start` | yes | start month, `YYYY-MM` |
 | `end` | no | expected or actual end month, `YYYY-MM`; omit for open-ended work |
 | `paused` | no | boolean, default `false` |
+| `done` | no | boolean, default `false`; marks the project as completed before its `end` month is over |
 | `featured` | no | boolean, default `true`; `false` lists the project in the compact "Smaller projects" section (pt: "Projetos menores") instead of the main index. The split is by project scale, not by whether it was coursework |
 | `context` | no | course or program; shown in the index for main case studies too |
 | `role` | yes | |
@@ -62,7 +63,7 @@ Add an MDX file to `src/content/projects/pt/` and/or `src/content/projects/en/`.
 
 ### Automatic status
 
-Status is derived at build time in `src/lib/timeline.ts`. Up to the last day of the `end` month, the project shows as in progress with its expected end date; from the first day of the following month, it shows as completed in the `end` month (e.g. `end: '2026-12'` reads "concluído em 12/2026" from January 2027 on).
+Status is derived at build time in `src/lib/timeline.ts`. Up to the last day of the `end` month, the project shows as in progress with its expected end date; from the first day of the following month, it shows as completed in the `end` month (e.g. `end: '2026-12'` reads "concluído em 12/2026" from January 2027 on). Set `done: true` to show it as completed right away.
 
 The deploy workflow rebuilds daily (cron 06:00 UTC) so the published site stays current. GitHub disables scheduled workflows after 60 days without repository activity; if that happens, re-enable the workflow in the Actions tab.
 

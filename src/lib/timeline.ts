@@ -24,7 +24,7 @@ const afterMonth = (m: string) => {
 };
 
 export function projectState(d: Data, now = new Date()): State {
-  if (d.end && now >= afterMonth(d.end)) return 'done';
+  if (d.end && (d.done || now >= afterMonth(d.end))) return 'done';
   return d.paused ? 'paused' : 'active';
 }
 

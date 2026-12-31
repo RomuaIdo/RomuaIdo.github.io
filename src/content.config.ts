@@ -36,6 +36,8 @@ const projects = defineCollection({
       // Expected or actual end month; omit for open-ended work.
       end: month.optional(),
       paused: z.boolean().default(false),
+      // Finished before the end month is over; needs `end`.
+      done: z.boolean().default(false),
       // Course or program the project belongs to.
       context: z.string().optional(),
       // Featured (larger) projects get a full row in the index; the rest go to the smaller-projects list.
